@@ -11,6 +11,10 @@ Neigung: 0° = waagrecht, −90° = senkrecht nach unten. Kippung: + = rechte Bi
 
 Bildformat: immer 16:9, mittig aus dem Sensorbild geschnitten. Die App geht beim Start auf Vollbild und stellt quer fest (`screen.orientation.lock('landscape')`, als installierte App über das Manifest). Die Vorschau zeigt genau den Ausschnitt, der ins Foto kommt. Nur wenn das Feststellen nicht klappt und das Handy hoch steht, wird das Foto hoch (9:16).
 
+## Teilen
+
+Chrome gibt höchstens 10 Dateien und 50 MB aufs Mal weiter. Die Fotoliste teilt darum in Paketen: bis 8 Fotos (höchstens 40 MB) und eine CSV dazu. Weitergegebene Fotos bekommen ein ✓ (nur Namen in localStorage). Ob der Empfänger fertig hochgeladen hat, erfährt die App nicht.
+
 ## Raumliste («Was fehlt»)
 
 - Die Liste der Räume und Motive steht **nicht** in diesem Repo. Sie kommt gepackt im Link-Anhang `#liste=…` (JSON, deflate-raw, base64url).

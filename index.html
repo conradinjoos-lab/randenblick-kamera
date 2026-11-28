@@ -78,6 +78,8 @@
   #liste { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-top: 12px; }
   .foto { background: #171a1e; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 12px; }
   .foto img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; background: #000; }
+  .knopf[hidden] { display: none; }
+  .foto.weiter div b::after { content: ' ✓'; color: var(--good); }
   .foto div { padding: 6px 8px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .foto div b { color: var(--text); font-weight: 600; }
   .fehler { color: var(--bad); }
@@ -168,7 +170,9 @@
   <p id="galerieinfo"></p>
   <label class="schalter"><input type="checkbox" id="autospeichern" checked> Jedes Foto sofort in «Downloads» speichern</label>
   <div>
-    <button id="alleteilen" class="knopf">Alle teilen / speichern</button>
+    <p id="teilinfo" aria-live="polite"></p>
+    <button id="alleteilen" class="knopf haupt" hidden>Fotos teilen</button>
+    <button id="nochmals" class="knopf" hidden>Alle nochmals teilen</button>
     <button id="csvknopf" class="knopf">CSV-Tabelle</button>
     <button id="leeren" class="knopf weg">Liste leeren</button>
   </div>
@@ -210,6 +214,7 @@ let quelle = null;           // 'sensor' | 'event' | null
 let stream = null, spur = null, imageCapture = null;
 let fotos = [];              // {id, name, blob, url, meta}
 let wakeLock = null;
+let geteilt = new Set();     // Namen der schon weitergegebenen Fotos
 
 // ---------- Speicher (IndexedDB) ----------
 let db = null;
@@ -659,7 +664,8 @@ function herunterladen(blob, name) {
 function fotoAnzeigen(foto) {
   foto.url = foto.url || URL.createObjectURL(foto.blob);
   const m = foto.meta, el = document.createElement('div');
-  el.className = 'foto';
+  el.className = 'foto' + (geteilt.has(foto.name) ? ' weiter' : '');
+  el.dataset.name = foto.name;
   const img = document.createElement('img'); img.src = foto.url; img.alt = foto.name; img.loading = 'lazy';
   const t = document.createElement('div');
   const zeit = new Date(m.zeit);
@@ -672,18 +678,61 @@ function fotoAnzeigen(foto) {
   $('liste').prepend(el);
   $('galerieknopf').textContent = fotos.length;
   $('galerieknopf').style.backgroundImage = 'url("' + foto.url + '")';
+  teilenZeigen();
   $('galerieinfo').textContent = fotos.length + ' Fotos auf diesem Handy gespeichert. Antippen lädt ein einzelnes Foto herunter.';
 }
 
-$('alleteilen').onclick = async () => {
-  if (!fotos.length) return;
-  const files = fotos.map(f => new File([f.blob], f.name, { type: 'image/jpeg' }));
-  files.push(new File([RB.csv(fotos.map(f => f.meta))], 'randenblick-fotos.csv', { type: 'text/csv' }));
-  if (navigator.canShare && navigator.canShare({ files })) {
-    try { await navigator.share({ files, title: 'Randenblick Fotos' }); return; } catch (e) { if (e.name === 'AbortError') return; }
+// Chrome gibt höchstens 10 Dateien und 50 MB aufs Mal weiter. Darum Pakete: 8 Fotos + CSV, höchstens 40 MB.
+// Jedes Paket braucht ein eigenes Antippen. Was weitergegeben ist, steht nur als Name im localStorage; die Fotos selbst bleiben unberührt.
+const PAKET_FOTOS = 8, PAKET_BYTES = 40e6;
+let teiltGerade = false;
+const offen = () => fotos.filter(f => !geteilt.has(f.name));
+function paketVon(reihe) {
+  const p = []; let bytes = 0;
+  for (const f of reihe) {
+    if (p.length && (p.length >= PAKET_FOTOS || bytes + f.blob.size > PAKET_BYTES)) break;
+    p.push(f); bytes += f.blob.size;
   }
-  fotos.forEach(f => herunterladen(f.blob, f.name));
-  herunterladen(new Blob([RB.csv(fotos.map(f => f.meta))], { type: 'text/csv' }), 'randenblick-fotos.csv');
+  return p;
+}
+function paketeZahl(reihe) { let n = 0; while (reihe.length) { reihe = reihe.slice(paketVon(reihe).length); n++; } return n; }
+function teilenZeigen(meldung) {
+  const rest = offen(), n = paketVon(rest).length, pakete = paketeZahl(rest);
+  $('alleteilen').hidden = !rest.length;
+  $('alleteilen').textContent = n === 1 ? '1 Foto teilen' : n + ' Fotos teilen';
+  $('nochmals').hidden = !fotos.some(f => geteilt.has(f.name));
+  $('teilinfo').textContent = [meldung, !fotos.length ? '' : !rest.length ? 'Alle Fotos sind weitergegeben ✓'
+    : (fotos.length - rest.length) + ' von ' + fotos.length + ' weitergegeben, noch ' + pakete + (pakete === 1 ? ' Paket.' : ' Pakete.')].filter(Boolean).join(' ');
+}
+async function paketTeilen() {
+  const paket = paketVon(offen());
+  if (!paket.length || teiltGerade) return;
+  const csvName = 'randenblick-fotos_' + paket[0].name.replace(/\.jpg$/, '') + '.csv';
+  const files = paket.map(f => new File([f.blob], f.name, { type: 'image/jpeg' }));
+  files.push(new File([RB.csv(paket.map(f => f.meta))], csvName, { type: 'text/csv' }));
+  if (!(navigator.canShare && navigator.canShare({ files }))) {
+    return teilenZeigen('Teilen geht in diesem Browser nicht. Fotos einzeln antippen, um sie zu speichern.');
+  }
+  teiltGerade = true; $('alleteilen').disabled = true;
+  let meldung = '';
+  try {
+    await navigator.share({ files, title: 'Randenblick Fotos' });
+    paket.forEach(f => geteilt.add(f.name));
+    speichern('rb-geteilt', [...geteilt]);
+    $('liste').querySelectorAll('.foto').forEach(el => el.classList.toggle('weiter', geteilt.has(el.dataset.name)));
+  } catch (e) {
+    meldung = e.name === 'AbortError' ? 'Abgebrochen.' : 'Teilen fehlgeschlagen (' + (e.name || e) + '). Nochmals antippen.';
+  } finally {
+    teiltGerade = false; $('alleteilen').disabled = false;
+    teilenZeigen(meldung);
+  }
+}
+$('alleteilen').onclick = paketTeilen;
+$('nochmals').onclick = () => {
+  if (teiltGerade) return;
+  geteilt.clear(); speichern('rb-geteilt', []);
+  $('liste').querySelectorAll('.foto.weiter').forEach(el => el.classList.remove('weiter'));
+  teilenZeigen();
 };
 $('csvknopf').onclick = () => {
   const name = 'randenblick-fotos_' + new Date().toISOString().slice(0, 10) + '.csv';
@@ -694,6 +743,7 @@ $('leeren').onclick = async () => {
   await dbTun('readwrite', st => st.clear());
   fotos.forEach(f => f.url && URL.revokeObjectURL(f.url));
   fotos = []; $('liste').replaceChildren();
+  geteilt.clear(); speichern('rb-geteilt', []); teilenZeigen();
   $('galerieknopf').textContent = '0'; $('galerieknopf').style.backgroundImage = '';
   $('galerieinfo').textContent = 'Keine Fotos in der Liste.';
 };
@@ -767,6 +817,7 @@ $('los').onclick = async () => {
   $('autospeichern').checked = sicher(() => localStorage.getItem('rb-auto'), '1') !== '0';
   $('fertigweg').checked = sicher(() => localStorage.getItem('rb-fertigweg'), '1') !== '0';
   stand = lesen('rb-stand') || {};
+  geteilt = new Set(lesen('rb-geteilt') || []);
   ziel = lesen('rb-ziel');
   const gespeichert = lesen('rb-liste');
   if (gespeichert) liste = sicher(() => RB.listeAufbauen(gespeichert), null);
