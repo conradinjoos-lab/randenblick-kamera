@@ -57,7 +57,7 @@
   #zielzahl { font-variant-numeric: tabular-nums; color: var(--accent); font-weight: 600; }
   #zielmotiv { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
   #hinweis { position: fixed; left: 12px; right: 12px; bottom: calc(176px + env(safe-area-inset-bottom)); padding: 8px 12px;
-    text-align: center; font-size: 14px; display: none; }
+    text-align: center; font-size: 14px; display: none; z-index: 10; }
   #hinweis.an { display: block; }
   #blitz { position: fixed; inset: 0; background: #fff; opacity: 0; pointer-events: none; transition: opacity .25s; }
 
@@ -146,10 +146,15 @@
 <section id="start" class="seite an">
   <h1>Randenblick Kamera</h1>
   <p>Macht Fotos und schreibt <b>Standort, Höhe, Blickrichtung, Neigung und Kippung</b> direkt in die Bilddatei.
-    Die Fotos bleiben auf dem Handy – nichts wird ins Internet geschickt.</p>
+    <span id="startprivat">Die Fotos bleiben auf dem Handy – nichts wird ins Internet geschickt.</span></p>
   <button id="los" class="knopf haupt">Kamera und Sensoren starten</button>
   <p id="startfehler" class="fehler"></p>
   <p id="listeinfo"></p>
+  <div id="sendenstart" hidden>
+    <h2>Automatisch senden</h2>
+    <p class="sendeinfo" aria-live="polite"></p>
+    <label class="schalter"><input type="checkbox" class="sendenan"> Fotos automatisch verschlüsselt senden</label>
+  </div>
   <h2>So werden die Daten möglichst genau</h2>
   <ul>
     <li>Im Freien warten, bis die GPS-Anzeige <span class="good">grün</span> ist (unter 5 m). Drinnen ist GPS meist 10–30 m daneben.</li>
@@ -168,6 +173,11 @@
   <button id="zurueck" class="knopf">‹ Zur Kamera</button>
   <h1>Aufgenommene Fotos</h1>
   <p id="galerieinfo"></p>
+  <div id="sendengalerie" hidden>
+    <label class="schalter"><input type="checkbox" class="sendenan"> Fotos automatisch verschlüsselt senden</label>
+    <p class="sendeinfo" aria-live="polite"></p>
+    <button id="nochmalsenden" class="knopf">Alle nochmals senden</button>
+  </div>
   <label class="schalter"><input type="checkbox" id="autospeichern" checked> Jedes Foto sofort in «Downloads» speichern</label>
   <div>
     <p id="teilinfo" aria-live="polite"></p>
@@ -201,7 +211,8 @@
   </form>
 </dialog>
 
-<script src="rechnen.js?v=2"></script>
+<script src="rechnen.js?v=3"></script>
+<script src="senden.js?v=1"></script>
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
@@ -641,6 +652,7 @@ async function aufnehmen() {
     fotoAnzeigen(foto);
     await dbTun('readwrite', st => st.put({ id: name, name, blob, meta: zeile }));
     if ($('autospeichern').checked) herunterladen(blob, name);
+    sendenAnstossen();
     const warn = [];
     if (!pos) warn.push('ohne GPS'); else if (pos.acc > 12) warn.push('GPS ungenau (±' + Math.round(pos.acc) + ' m)');
     if (!lage) warn.push('ohne Richtung'); else if (lage.streuung > 3) warn.push('verwackelt');
@@ -739,11 +751,18 @@ $('csvknopf').onclick = () => {
   herunterladen(new Blob([RB.csv(fotos.map(f => f.meta))], { type: 'text/csv;charset=utf-8' }), name);
 };
 $('leeren').onclick = async () => {
-  if (!fotos.length || !confirm('Liste leeren? Fotos, die schon in «Downloads» oder in der Galerie liegen, bleiben dort.')) return;
-  await dbTun('readwrite', st => st.clear());
-  fotos.forEach(f => f.url && URL.revokeObjectURL(f.url));
-  fotos = []; $('liste').replaceChildren();
+  await nachladen();
+  const nicht = sendeKonfig ? zuSenden().length : 0;
+  if (!fotos.length || !confirm((nicht ? 'Achtung: ' + nicht + ' Fotos sind noch nicht gesendet. ' : '')
+    + (sendeKonfig ? 'Ob die Fotos am PC angekommen sind, weiss die App nicht. ' : '')
+    + 'Liste leeren? Fotos, die schon in «Downloads» oder in der Galerie liegen, bleiben dort.')) return;
+  const weg = fotos; fotos = [];
+  if (sendeStopp) sendeStopp.abort();
+  await dbTun('readwrite', st => { let r; weg.forEach(f => { r = st.delete(f.id); }); return r; });
+  weg.forEach(f => f.url && URL.revokeObjectURL(f.url));
+  $('liste').replaceChildren();
   geteilt.clear(); speichern('rb-geteilt', []); teilenZeigen();
+  gesendet.clear(); speichern('rb-gesendet', []); sendenZeigen();
   $('galerieknopf').textContent = '0'; $('galerieknopf').style.backgroundImage = '';
   $('galerieinfo').textContent = 'Keine Fotos in der Liste.';
 };
@@ -782,12 +801,107 @@ $('standweg').onclick = () => {
   if (!confirm('Alle Zähler auf null setzen? Die Fotos selbst bleiben.')) return;
   stand = {}; speichern('rb-stand', stand); listeAnzeigen();
 };
-window.addEventListener('hashchange', listeAusLink);
+window.addEventListener('hashchange', async () => { await eingangAusLink(); await listeAusLink(); });
 
 async function wachHalten() {
   try { if ('wakeLock' in navigator && !document.hidden) wakeLock = await navigator.wakeLock.request('screen'); } catch { }
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && stream) wachHalten(); });
+
+// ---------- Automatisch senden (senden.js; nur mit privatem Link) ----------
+let sendeKonfig = null, gesendet = new Set(), sendeLaeuft = false, sendeStopp = null, sendeUhr = 0, sendeWarte = 0, sendeText = '', bereit = false, sendeFrueh = 0;
+const RBS = typeof RBSenden !== 'undefined' ? RBSenden : null;   // fehlt senden.js, läuft die Kamera trotzdem
+const sendenAn = () => sicher(() => localStorage.getItem('rb-senden'), '1') !== '0';
+const zuSenden = () => fotos.filter(f => !gesendet.has(f.name));
+const fehlversuche = new Map();   // ein Foto, das immer scheitert, kommt ans Ende der Reihe
+async function nachladen() {      // Fotos und Sende-Stand, die ein anderer Tab hinzugefügt hat
+  (lesen('rb-gesendet') || []).forEach(n => gesendet.add(n));
+  const alle = await dbTun('readonly', st => st.getAll());
+  (alle || []).filter(a => !fotos.some(f => f.name === a.name)).sort((x, y) => x.name < y.name ? -1 : 1).forEach(f => { fotos.push(f); fotoAnzeigen(f); });
+}
+function sendenZeigen() {
+  const da = !!sendeKonfig;
+  $('sendenstart').hidden = $('sendengalerie').hidden = !da;
+  if (!da) return;
+  $('startprivat').textContent = 'Mit eingeschaltetem «Automatisch senden» gehen die Fotos verschlüsselt an den Projekt-PC – lesen kann sie nur dieser.';
+  const rest = zuSenden().length, n = fotos.length, an = sendenAn();
+  const t = !bereit ? 'Fotos werden geladen …' : !n ? 'Bereit – es gibt noch keine Fotos.'
+    : !rest ? 'Alle ' + n + ' Fotos gesendet ✓'
+    : !an ? 'Ausgeschaltet. ' + rest + ' von ' + n + ' Fotos sind nicht gesendet.'
+    : (n - rest) + ' von ' + n + ' gesendet' + (sendeLaeuft ? ' … Seite offen lassen.' : '.');
+  document.querySelectorAll('.sendeinfo').forEach(e => { e.textContent = t + (rest && an && sendeText ? ' ' + sendeText : ''); });
+  document.querySelectorAll('.sendenan').forEach(e => { e.checked = an; });
+}
+async function sendenAnstossen() {
+  if (!sendeKonfig || !bereit || sendeLaeuft || !sendenAn() || Date.now() < sendeFrueh) return sendenZeigen();
+  if (!navigator.locks) return sendenLauf();
+  await navigator.locks.request('rb-senden', { ifAvailable: true }, l => l && !sendeLaeuft ? sendenLauf() : sendenZeigen());  // nur ein Tab sendet
+}
+async function sendenLauf() {
+  clearTimeout(sendeUhr);
+  sendeLaeuft = true; sendeText = '';
+  await nachladen();
+  const kaputt = new Set();
+  let sperre = null;
+  try { if (!stream && zuSenden().length) sperre = await navigator.wakeLock.request('screen'); } catch { }
+  let erneut = false;
+  while (sendenAn()) {
+    const f = zuSenden().filter(x => !kaputt.has(x.name)).sort((x, y) => (fehlversuche.get(x.name) || 0) - (fehlversuche.get(y.name) || 0))[0];
+    sendenZeigen();
+    if (!f) break;
+    sendeStopp = new AbortController();
+    try {
+      await RBS.eines(f, sendeKonfig, sendeStopp.signal);
+      if (!fotos.includes(f)) continue;                    // inzwischen gelöscht
+      (lesen('rb-gesendet') || []).forEach(n => gesendet.add(n));
+      gesendet.add(f.name); speichern('rb-gesendet', [...gesendet]); sendeWarte = 0;
+    } catch (e) {
+      if (!sendenAn() || !fotos.includes(f)) break;
+      fehlversuche.set(f.name, (fehlversuche.get(f.name) || 0) + 1);
+      if (e && e.foto) { kaputt.add(f.name); continue; }   // ein einzelnes Foto darf die anderen nicht aufhalten
+      sendeWarte = Math.min(sendeWarte ? sendeWarte * 2 : 5, 300);
+      sendeText = e && e.status === 401 ? 'Der Empfang ist abgeschaltet oder der Link ist ungültig.'
+        : e && e.status ? 'Der Speicher nimmt gerade nichts an (' + e.status + ').' : 'Keine Verbindung – wird von selbst wiederholt.';
+      erneut = true; break;
+    }
+  }
+  if (!erneut && kaputt.size) sendeText = kaputt.size + ' Fotos liessen sich nicht lesen oder sind zu gross.';
+  sendeFrueh = erneut ? Date.now() + sendeWarte * 1000 - 500 : 0;   // keine vergeblichen Wiederholungen bei jeder Aufnahme
+  if (erneut && sendenAn()) sendeUhr = setTimeout(sendenAnstossen, sendeWarte * 1000);
+  sendeLaeuft = false; sendeStopp = null;
+  if (sperre) sperre.release().catch(() => { });
+  sendenZeigen();
+}
+async function eingangAusLink() {
+  const m = /^#eingang=(.+)$/.exec(location.hash);
+  if (!m) return false;
+  if (!RBS) { hinweis('Senden noch nicht geladen – bitte den Link nochmals öffnen.', 8000); return true; }   // Link in der Adresse stehen lassen
+  history.replaceState(null, '', location.pathname + location.search);
+  const k = await RBS.einstellung(m[1]).catch(() => null);
+  if (!k) { hinweis('Dieser Sende-Link ist nicht gültig.', 6000); return true; }
+  sendeKonfig = k; speichern('rb-eingang', m[1]); sicher(() => localStorage.setItem('rb-senden', '1'));
+  hinweis('Automatisch senden ist eingeschaltet.', 4000);
+  sendenAnstossen();
+  return true;
+}
+document.querySelectorAll('.sendenan').forEach(e => {
+  e.onchange = () => {
+    sicher(() => localStorage.setItem('rb-senden', e.checked ? '1' : '0'));
+    if (!e.checked) { clearTimeout(sendeUhr); if (sendeStopp) sendeStopp.abort(); }
+    sendeWarte = 0; sendeFrueh = 0; sendenAnstossen();
+  };
+});
+$('nochmalsenden').onclick = () => {
+  if (!fotos.length || !confirm('Alle ' + fotos.length + ' Fotos nochmals senden? Das braucht nochmals Datenvolumen.')) return;
+  gesendet.clear(); speichern('rb-gesendet', []); sendeFrueh = 0; sendenAnstossen();
+};
+window.addEventListener('storage', async ev => {          // ein anderer Tab hat den Link geöffnet oder gesendet
+  if (ev.key === 'rb-eingang' && ev.newValue && RBS) sendeKonfig = await RBS.einstellung(lesen('rb-eingang')).catch(() => null);
+  if (ev.key === 'rb-gesendet') gesendet = new Set(lesen('rb-gesendet') || []);
+  if (ev.key === 'rb-eingang' || ev.key === 'rb-gesendet') { sendenZeigen(); sendenAnstossen(); }
+});
+window.addEventListener('online', () => { sendeFrueh = 0; sendenAnstossen(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && bereit) nachladen().then(sendenAnstossen); });
 
 // ---------- Start ----------
 $('los').onclick = async () => {
@@ -822,11 +936,16 @@ $('los').onclick = async () => {
   const gespeichert = lesen('rb-liste');
   if (gespeichert) liste = sicher(() => RB.listeAufbauen(gespeichert), null);
   if (ziel && !ortVon(ziel.id)) ziel = null;
+  gesendet = new Set(lesen('rb-gesendet') || []);
+  const eingang = lesen('rb-eingang');
+  if (eingang && RBS) sendeKonfig = await RBS.einstellung(eingang).catch(() => null);
+  await eingangAusLink();
   if (!await listeAusLink()) listeAnzeigen();
   db = await dbOeffnen();
   const alle = await dbTun('readonly', st => st.getAll());
-  if (alle && alle.length) { alle.sort((a, b) => a.name < b.name ? -1 : 1); fotos = alle; alle.forEach(fotoAnzeigen); }
+  if (alle && alle.length) { alle.sort((a, b) => a.name < b.name ? -1 : 1); fotos = [...alle, ...fotos.filter(f => !alle.some(a => a.name === f.name))]; alle.forEach(fotoAnzeigen); }
   else $('galerieinfo').textContent = 'Noch keine Fotos.';
+  bereit = true; sendenAnstossen();
 })();
 </script>
 </body>

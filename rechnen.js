@@ -277,7 +277,11 @@
     'lv95_e', 'lv95_n', 'hoehe_ln02_m', 'richtung_geo_grad', 'richtung_mag_grad', 'neigung_grad', 'kippung_grad', 'richtung_streuung_grad',
     'blick_x', 'blick_y', 'blick_z', 'oben_x', 'oben_y', 'oben_z', 'quelle', 'breite_px', 'hoehe_px', 'notiz'];
   function csv(rows) {
-    const q = v => v == null ? '' : (/[;"\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v));
+    const q = v => {
+      let t = v == null ? '' : String(v);
+      if (/^[=+\-@\t\r]/.test(t) && !/^[+-]?\d+([.,]\d+)?$/.test(t)) t = "'" + t;   // keine Formeln in Excel
+      return /[;"\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+    };
     return '﻿' + [CSV_SPALTEN.join(';')].concat(rows.map(r => CSV_SPALTEN.map(k => q(r[k])).join(';'))).join('\r\n') + '\r\n';
   }
 

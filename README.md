@@ -5,7 +5,7 @@ Web-App für Android-Chrome: Sie macht Fotos und schreibt Standort, Höhe, Blick
 - EXIF-GPS: Breite, Länge, Höhe ü. M. (LN02, genähert), `GPSHPositioningError`, `GPSImgDirection` (geografisch Nord, Missweisung +3.4°).
 - `UserComment`: Neigung, Kippung, Messstreuung, ellipsoidische Höhe, LV95-Koordinaten.
 - CSV mit allen Werten, auch die Blick- und Oben-Vektoren (x Ost, y Nord, z oben).
-- Die Fotos bleiben auf dem Handy (Downloads bzw. Teilen). Die Seite sendet nichts an einen Server.
+- Die Fotos bleiben auf dem Handy (Downloads bzw. Teilen). Ohne privaten Sende-Link sendet die Seite nichts. Mit dem Link (einmal öffnen) schickt sie jedes Foto automatisch, auf dem Handy verschlüsselt, an einen Zwischenspeicher; lesen kann es nur der Empfänger-PC. Schlüssel und Adresse stehen nicht in diesem Code. Abschaltbar mit «Fotos automatisch verschlüsselt senden».
 
 Neigung: 0° = waagrecht, −90° = senkrecht nach unten. Kippung: + = rechte Bildseite tiefer.
 
